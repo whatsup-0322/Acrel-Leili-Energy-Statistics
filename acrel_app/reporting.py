@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import math
 import os
 import re
@@ -9,15 +10,20 @@ import unicodedata
 import uuid
 from datetime import date, datetime
 from pathlib import Path
-from typing import Iterable
+from typing import TYPE_CHECKING, Callable, Iterable
 
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.datavalidation import DataValidation
 
-from .config import verify_template
+from .config import resource_path, today, verify_template
 from .service import MeterResult
+
+if TYPE_CHECKING:
+    from .models import PeriodSpec
+
+PERIOD_TEMPLATE_SHA256 = "102be37af944bd9ed50e1fde8812b059cdc3444fe799083266f41119cfc69851"
 
 FONT_NAME = "微软雅黑"
 NAVY = "1F3864"
@@ -383,6 +389,86 @@ def _make_pair_workbook(results: list[MeterResult], project_name: str, start: da
     return wb
 
 
+def verify_period_template() -> Path:
+    path = resource_path("assets/耗电统计模板_同表前后对比.xlsx")
+    try:
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError as exc:
+        raise RuntimeError("无法读取同表前后对比模板，请重新解压完整程序包。") from exc
+    if digest != PERIOD_TEMPLATE_SHA256:
+        raise RuntimeError("同表前后对比模板校验失败，已停止导出，请重新解压完整程序包。")
+    return path
+
+
+def _period_band(ws, title_row: int, result: MeterResult, interval: tuple[date, date]) -> int:
+    """Write one stage; the second column shows coverage, not another device."""
+    start, end = interval
+    title = ws.cell(title_row, 1)
+    title.value += (f"    {start} 至 {end}    有效 {result.valid_days} / {(end-start).days+1} 天"
+                    f"\n运行阈值 {result.threshold:.3f} kW    低可信度 {result.low_confidence_days} 天")
+    title.alignment = _align("left", wrap=True, indent=1)
+    ws.row_dimensions[title_row].height = 43
+    first = title_row + 2
+    total = first + max(1, result.valid_days)
+    for r, day in enumerate(result.days, first):
+        ws.cell(r, 1, day.day).number_format = "yyyy-mm-dd"
+        cell = ws.cell(r, 2, day.coverage)
+        if day.coverage < 0.9:
+            cell.fill = _fill("FFE8C3")
+        ws.cell(r, 3, day.kwh)
+        ws.cell(r, 4, day.hours)
+        ws.cell(r, 5, f'=IF(D{r}="","",ROUND(24-D{r},2))')
+        ws.cell(r, 6, f'=IF(OR(C{r}="",D{r}=""),"",IFERROR(C{r}/D{r},""))')
+    if not result.days:
+        ws.cell(first, 2, "无有效运行数据")
+        ws.cell(first, 5).value = ws.cell(first, 6).value = None
+    for col in 'CDE':
+        addr = f'{col}{first}:{col}{total-1}'
+        ws[f'{col}{total}'] = f'=IF(COUNT({addr})=0,"",SUM({addr}))'
+    ws[f'F{total}'] = f'=IFERROR(C{total}/D{total},"")'
+    return total
+
+
+def _make_period_workbook(results: list[MeterResult], project_name: str, periods: PeriodSpec):
+    before, after = results
+    if not before.meter_number or before.meter_number != after.meter_number:
+        raise ValueError("同表对比需使用同一电表编号的两段数据。")
+    for result, (start, end) in zip(results, (periods.before, periods.after)):
+        if any(not start <= day.day <= end for day in result.days):
+            raise ValueError("对比数据超出所选时段，请重新预览。")
+    wb = load_workbook(verify_period_template())
+    ws = wb["耗电确认表"]
+    n1, n2 = max(1, before.valid_days), max(1, after.valid_days)
+    _grow_pair_template(ws, n1 - 10, n2 - 10)
+    if (n1, n2) != (10, 10):
+        _rebuild_pair_layout(ws, n1, n2)
+    for coord, value in (("B2", project_name), ("B3", before.name), ("E2", before.meter_number)):
+        cell = ws[coord]
+        cell.value = value
+        cell.data_type = 's'
+        cell.alignment = _align("left", wrap=True, indent=1)
+        row = ws.row_dimensions[cell.row]
+        row.height = max(row.height or 26, _lines_for(value, 38 if coord[0] == 'B' else 22) * 16 + 8)
+    for coord, stamp in (("B4", today()), ("E3", periods.switch)):
+        ws[coord] = stamp
+        ws[coord].number_format = "yyyy-mm-dd"
+    t1 = _period_band(ws, 5, before, periods.before)
+    t2 = _period_band(ws, t1 + 2, after, periods.after)
+    ws["E4"] = f'=IFERROR(IF(OR(F{t1}="",F{t2}="",F{t1}=0),"—",(F{t1}-F{t2})/F{t1}),"—")'
+    notes = ws.cell(t2 + 2, 1)
+    switch = "计入更换前" if periods.switch == periods.before[1] else (
+        "计入更换后" if periods.switch == periods.after[0] else "未计入统计")
+    notes.value += (f"\n4. 切换日{switch}。阈值依据：更换前 — {before.threshold_basis}；"
+                    f"更换后 — {after.threshold_basis}。")
+    ws.row_dimensions[notes.row].height = max(92, _lines_for(notes.value, 84) * 15 + 8)
+    ws.page_setup.fitToHeight = 1 if n1 + n2 <= 24 else 0
+    ws.page_setup.fitToWidth = 1
+    ws.freeze_panes = None
+    wb.calculation.fullCalcOnLoad = True
+    wb.active = 0
+    return wb
+
+
 # ---------------------------------------------------------------------------
 # Single-meter confirmation sheet
 # ---------------------------------------------------------------------------
@@ -740,15 +826,33 @@ def write_workbook(
     target: Path,
     overwrite: bool = False,
 ) -> Path:
+    return _write_atomic(target, overwrite, lambda: build_workbook(results, project_name, start, end, target))
+
+
+def write_period_workbook(
+    results: list[MeterResult], project_name: str, periods: PeriodSpec, target: Path, overwrite: bool = False,
+) -> Path:
+    return _write_atomic(target, overwrite, lambda: _make_period_workbook(results, project_name, periods))
+
+
+def _write_atomic(target: Path, overwrite: bool, build: Callable[[], Workbook]) -> Path:
     target.parent.mkdir(parents=True, exist_ok=True)
     if target.exists() and not overwrite:
         raise FileExistsError(str(target))
     temp = target.with_name(f".{target.stem}.{uuid.uuid4().hex[:8]}.tmp.xlsx")
     try:
-        wb = build_workbook(results, project_name, start, end, target)
-        wb.save(temp)
-        wb.close()
-        os.replace(temp, target)
+        wb = build()
+        try:
+            wb.save(temp)
+        finally:
+            wb.close()
+        # On Windows rename refuses a file created after the initial check.
+        if overwrite:
+            os.replace(temp, target)
+        elif os.name == 'nt':
+            os.rename(temp, target)
+        else:
+            os.link(temp, target)
     except PermissionError as exc:
         raise PermissionError(
             f"无法写入“{target.name}”，文件可能正被 Excel/WPS 打开。请关闭该文件后重试。"

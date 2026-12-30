@@ -197,5 +197,62 @@ class OutputFolderUiTests(unittest.TestCase):
         self.assertTrue(any("当前已保存" in text and "90.000" in text for text in labels2), labels2)
 
 
+    def test_preview_export_is_explicit_and_retriable(self):
+        from datetime import date
+        from acrel_app.models import ReportSnapshot, PeriodSpec
+        from acrel_app.preview import PreviewWindow
+        from acrel_app.service import DailyResult, MeterResult
+        app = self.app
+        app.deiconify()
+        app._startup_continued = True
+        config.set_output_dir(self.tmp / 'reports')
+        app._initial_load()
+        app._show_project('14640')
+        meter = app.current_meters[0]
+        app._toggle_meter(str(meter['rowId']))
+        day = date(2025, 1, 1)
+        result = MeterResult(meter, .5, '测试', False, [DailyResult(day, 12, 1, 288, 12, 1)], 12, 1, 12, 12)
+        def run_inline(target, **kw):
+            return mock.Mock(start=target)
+
+        with mock.patch.object(ui.threading, 'Thread', side_effect=run_inline), \
+             mock.patch.object(app, 'after'), mock.patch.object(ui.service, 'fetch_and_compute', return_value=[result]) as fetch, \
+             mock.patch.object(ui.messagebox, 'askyesno', return_value=False) as ask, \
+             mock.patch.object(ReportSnapshot, 'export', autospec=True) as write:
+            target = config.build_output_path(app.current_project_name)
+            target.write_bytes(b'old')
+            app._generate()
+            app._poll_queue()
+            app.update()
+            window = next(w for w in app.winfo_children() if isinstance(w, PreviewWindow))
+            ask.assert_not_called()
+            window.btn_export.invoke()
+            ask.assert_called_once()
+            write.assert_not_called()
+            self.assertEqual(target.read_bytes(), b'old')
+            ask.return_value = True
+            write.side_effect = [PermissionError('占用'), None]
+            window.btn_export.invoke()
+            app._poll_queue()
+            self.assertIn('占用', window.status['text'])
+            window.btn_export.invoke()
+            app._poll_queue()
+            self.assertIn('已导出', window.status['text'])
+            self.assertIs(write.call_args.args[0], window.snapshot)
+            fetch.assert_called_once()
+            window.close()
+            spec = PeriodSpec(date(2025,1,2), (day,day), (date(2025,1,3), date(2025,1,3)), (.5,.75))
+            with mock.patch('acrel_app.periods.calculate', return_value=[result, result]):
+                app._calculate([meter], day, spec.after[1], spec)
+                app._poll_queue()
+                app.update()
+                window = next(w for w in app.winfo_children() if isinstance(w, PreviewWindow))
+                self.assertNotEqual(window.target, target)
+                window.btn_back.invoke()
+                dlg = self._dialog('同表前后对比')
+                self.assertIn('0.750', [w.get() for w in _descendants(dlg) if isinstance(w, ttk.Entry)])
+                self.assertEqual(write.call_count, 2)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

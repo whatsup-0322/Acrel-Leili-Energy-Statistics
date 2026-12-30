@@ -18,7 +18,7 @@ from typing import Any
 # overwrites V1 settings, encrypted credentials, cache or manual overrides.
 APP_NAME = "AcrelEnergyAssistantV2"
 APP_TITLE = "安科瑞 IoT · 耗电统计助手 V2"
-APP_VERSION = "2.0.1"
+APP_VERSION = "2.1.0"
 _LEGACY_OUTPUT_DIR = Path(r"D:\UserData\Desktop\1\耗电统计")
 DEFAULT_TOKEN_HINT = "sk-..."
 EXPECTED_TEMPLATE_SHA256 = "96ee260afec6dd11e142ba9ef1fa56531d175250e32afe38ad7705967c5bb5e8"

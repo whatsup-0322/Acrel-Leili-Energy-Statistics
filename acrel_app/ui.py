@@ -15,6 +15,7 @@ from tkinter import filedialog, messagebox, ttk
 # Keep startup light: reporting/openpyxl are imported only when a report is
 # actually written, not while the window is opening.
 from . import config, service
+from .models import PeriodSpec, ReportSnapshot
 
 NAVY = "#1F3864"
 BLUE = "#2F5597"
@@ -68,6 +69,7 @@ class App(tk.Tk):
         self.meter_by_row: dict[str, dict[str, Any]] = {}
         self.queue: queue.Queue = queue.Queue()
         self.running = False
+        self._exporting = False
         self._closing = False
         self._startup_continued = False
         self.progress_bar: ttk.Progressbar | None = None
@@ -250,13 +252,16 @@ class App(tk.Tk):
         self.lbl_current_project = tk.Label(
             head, text="请选择左侧项目", bg="#FFFFFF", fg=NAVY, font=(FONT, 14, "bold"), anchor="w"
         )
-        self.lbl_current_project.pack(side="left")
         self.lbl_project_meta = tk.Label(head, text="", bg="#FFFFFF", fg=TEXT_MUTED, font=(FONT, 9))
-        self.lbl_project_meta.pack(side="left", padx=(10, 0), pady=(5, 0))
         self.btn_threshold = ttk.Button(
             head, text="高级阈值设置…", style="Secondary.TButton", command=self._open_thresholds, state="disabled"
         )
         self.btn_threshold.pack(side="right")
+        self.btn_period = ttk.Button(head, text="同表前后对比…", style="Secondary.TButton",
+                                     command=self._open_periods, state="disabled")
+        self.btn_period.pack(side="right", padx=(0, 8))
+        self.lbl_current_project.pack(side="left")
+        self.lbl_project_meta.pack(side="left", padx=(10, 0), pady=(5, 0))
         tk.Frame(meter_card, bg="#E8EEF7", height=1).grid(row=1, column=0, sticky="ew", padx=16)
 
         # Meter actions
@@ -307,7 +312,7 @@ class App(tk.Tk):
         for text, days in (("近7天", 7), ("近30天", 30), ("近90天", 90)):
             ttk.Button(quick, text=text, style="Secondary.TButton", command=lambda d=days: self._preset_days(d)).pack(side="left", padx=(0, 5))
         self.btn_generate = ttk.Button(
-            ctrl, text="生成耗电统计", style="Primary.TButton", command=self._generate, state="disabled"
+            ctrl, text="预览耗电统计", style="Primary.TButton", command=self._generate, state="disabled"
         )
         self.btn_generate.grid(row=0, column=5, padx=(10, 16), pady=(10, 4), sticky="e")
         tk.Label(
@@ -533,6 +538,7 @@ class App(tk.Tk):
     def _update_generate_state(self) -> None:
         state = "normal" if (not self.running and self.current_meters and self.checked) else "disabled"
         self.btn_generate.configure(state=state)
+        self.btn_period.configure(state="normal" if self.current_meters and not self.running else "disabled")
 
     # ------------------------------------------------------------- date tools
     def _preset_days(self, days: int) -> None:
@@ -568,7 +574,7 @@ class App(tk.Tk):
                 self._open_settings(first_run=True)
             return
         self.running = True
-        self.btn_generate.configure(state="disabled")
+        self._update_generate_state()
         self._set_progress(0)
         self._set_status("正在更新项目与电表目录…", BLUE)
 
@@ -945,46 +951,93 @@ class App(tk.Tk):
         if not meters:
             messagebox.showwarning("未选择电表", "请勾选当前项目下的电表。", parent=self)
             return
+        self._calculate(meters, start, end)
+
+    def _open_periods(self, previous: ReportSnapshot | None = None) -> None:
+        if self.running or not self.current_meters:
+            return
+        from .periods import open_dialog
+        selected = self._selected_meters()
+        initial = selected[0] if len(selected) == 1 else None
+
+        def submit(meter, spec: PeriodSpec):
+            self._calculate([meter], spec.before[0], spec.after[1], spec)
+
+        if previous:
+            initial = previous.results[0].meter
+        open_dialog(self, self.current_project_name, self.current_meters, initial, submit,
+                    previous.periods if previous else None)
+
+    def _calculate(self, meters, start: date, end: date, spec: PeriodSpec | None = None) -> None:
+        if self.running:
+            return
         if not config.output_dir_configured():
-            messagebox.showinfo("确认输出目录", "首次使用请先确认耗电统计报表的输出文件夹。", parent=self)
             self._open_output_dir(first_run=True)
             return
         token = config.load_token()
         overrides = config.load_overrides()
-        out_dir = config.OUTPUT_DIR
-        out_path = config.build_output_path(self.current_project_name, out_dir)
-        # Ask before replacing an existing same-day report for this project.
-        overwrite = False
-        if out_path.exists():
-            overwrite = messagebox.askyesno(
-                "文件已存在",
-                f"今天的统计文件已存在：\n{out_path.name}\n\n是否覆盖？",
-                parent=self,
-            )
-            if not overwrite:
-                self._set_status("已取消生成：同名文件已存在。", TEXT_MUTED)
-                return
+        meters = [dict(m) for m in meters]
         self.running = True
-        self.btn_generate.configure(state="disabled")
+        self._update_generate_state()
         self.btn_threshold.configure(state="disabled")
         self._set_progress(0)
         self._set_status("正在检查本地缓存并获取数据…", BLUE)
         project_id = self.current_project_id
         project_name = self.current_project_name
-        selected_count = len(meters)
 
         def progress(stage: str, done: int, total: int, detail: str) -> None:
             self.queue.put(("progress", stage, done, total, detail))
 
         def worker():
             try:
-                results = service.fetch_and_compute(token, meters, start, end, overrides, progress=progress)
-                self.queue.put(("progress", "write", 0, 1, "正在生成 Excel（排版与公式）…"))
-                from . import reporting
-                reporting.write_workbook(results, project_name, start, end, out_path, overwrite=overwrite)
-                self.queue.put(("done", out_path, results, selected_count, start, end, project_id, project_name))
+                if spec is None:
+                    results = service.fetch_and_compute(token, meters, start, end, overrides, progress=progress)
+                else:
+                    from .periods import calculate
+                    results = calculate(token, meters[0], spec, progress)
+                snapshot = ReportSnapshot(project_id, project_name, start, end, results, spec)
+                self.queue.put(("preview", snapshot))
             except Exception as exc:  # noqa: BLE001
                 self.queue.put(("error", str(exc)))
+            finally:
+                self.queue.put(("finished",))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _show_preview(self, snapshot: ReportSnapshot) -> None:
+        from .preview import PreviewWindow
+        target = snapshot.planned_path()
+        window = PreviewWindow(self, snapshot, target, lambda: self._export(window, snapshot, target))
+        if snapshot.periods:
+            def revise():
+                window.close()
+                if self.current_project_id != snapshot.project_id:
+                    self._fill_projects(select_id=snapshot.project_id)
+                    self._show_project(snapshot.project_id)
+                self._open_periods(snapshot)
+            window.btn_back.configure(command=revise)
+        self._set_progress(100)
+        self._set_status(f"{snapshot.project_name} · 已完成计算，尚未导出。", BLUE)
+
+    def _export(self, window, snapshot: ReportSnapshot, target: Path) -> None:
+        if self.running or not any(result.valid_days for result in snapshot.results):
+            return
+        overwrite = target.exists()
+        if overwrite and not messagebox.askyesno(
+            "文件已存在", f"以下报表已存在，是否覆盖？\n{target}", default="no", parent=window
+        ):
+            return
+        self.running = self._exporting = True
+        self._update_generate_state()
+        window.set_exporting(True)
+        self._set_status("正在导出 Excel…", BLUE)
+
+        def worker():
+            try:
+                snapshot.export(target, overwrite)
+                self.queue.put(("exported", window, target))
+            except Exception as exc:
+                self.queue.put(("export_error", window, str(exc)))
             finally:
                 self.queue.put(("finished",))
 
@@ -1027,31 +1080,27 @@ class App(tk.Tk):
                         self._set_status(f"目录更新失败：{msg}", DANGER)
                     if not silent:
                         messagebox.showerror("更新目录失败", msg, parent=self)
-                elif kind == "done":
-                    _, path, results, count, start, end, pid, pname = item
-                    self._set_progress(100)
-                    self._set_status(f"生成成功：{path.name}", SUCCESS)
-                    if len(results) == 1:
-                        kind_desc = "单表《耗电确认表》"
-                    elif len(results) == 2:
-                        kind_desc = "双表《节电对比确认表》（沿用官方模板）"
-                    else:
-                        kind_desc = "《耗电对比总览》+ 每只电表一页明细"
-                    valid_meters = sum(1 for r in results if r.valid_days > 0)
-                    msg = (
-                        f"耗电统计已生成！\n\n项目：{pname}\n周期：{start.isoformat()} 至 {end.isoformat()}\n"
-                        f"电表：{len(results)} 只（{valid_meters} 只有效运行日）\n版式：{kind_desc}\n\n"
-                        f"文件：{path}\n\n是否立即打开文件？"
-                    )
-                    if messagebox.askyesno("生成成功", msg, parent=self):
-                        self._open_path(path)
+                elif kind == "preview":
+                    try:
+                        self._show_preview(item[1])
+                    except Exception as exc:
+                        self._set_status("无法显示预览，未导出文件。", DANGER)
+                        messagebox.showerror("无法显示预览", str(exc), parent=self)
+                elif kind == "exported":
+                    _, window, path = item
+                    self._set_status(f"导出成功：{path.name}", SUCCESS)
+                    window.exported(path)
+                elif kind == "export_error":
+                    _, window, msg = item
+                    self._set_status("导出失败，可在预览窗口重试。", DANGER)
+                    window.failed(msg)
                 elif kind == "error":
                     msg = item[1]
                     self._set_progress(0)
                     self._set_status("任务失败，请查看提示。", DANGER)
                     messagebox.showerror("操作失败", msg, parent=self)
                 elif kind == "finished":
-                    self.running = False
+                    self.running = self._exporting = False
                     self._update_generate_state()
                     self.btn_threshold.configure(state="normal" if self.current_meters else "disabled")
         except queue.Empty:
@@ -1079,6 +1128,9 @@ class App(tk.Tk):
             messagebox.showerror("无法打开输出目录", str(exc), parent=parent or self)
 
     def _on_close(self) -> None:
+        if self._exporting:
+            self.bell()
+            return
         if self.running:
             if not messagebox.askyesno("任务进行中", "当前任务仍在执行，确定退出吗？", parent=self):
                 return
