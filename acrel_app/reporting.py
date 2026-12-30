@@ -23,7 +23,7 @@ from .service import MeterResult
 if TYPE_CHECKING:
     from .models import PeriodSpec
 
-PERIOD_TEMPLATE_SHA256 = "102be37af944bd9ed50e1fde8812b059cdc3444fe799083266f41119cfc69851"
+PERIOD_TEMPLATE_SHA256 = "a1d4f28756585540ecdc0ed92373a3aa29dafae7c4523840eebc7ed22734770e"
 
 FONT_NAME = "微软雅黑"
 NAVY = "1F3864"
@@ -309,7 +309,7 @@ def _fill_pair_sheet(wb, results: list[MeterResult], project_name: str, start: d
             warnings.append(f"{comp_name} {comp.low_confidence_days} 天")
         if warnings:
             note_value = note_value.rstrip("\r\n \t") + (
-                "\r\n5. 低可信度提示：以下有效日的功率采样覆盖率不足 90%，请结合现场情况核对——"
+                "\n6. 低可信度提示：以下有效日的功率采样覆盖率不足 90%，请结合现场情况核对——"
                 + "、".join(warnings) + "；电表编号 " + base.meter_number + " / " + comp.meter_number + "。"
             )
         notes_cell.value = note_value
@@ -323,8 +323,8 @@ def _fill_pair_sheet(wb, results: list[MeterResult], project_name: str, start: d
     ws["E4"] = f'=IFERROR((F{total1}-F{total2})/F{total1},"—")'
     notes_text = ws.cell(notes, 1).value
     if isinstance(notes_text, str):
-        lines = _lines_for(notes_text, 90)
-        ws.row_dimensions[notes].height = max(87.75, 13.5 * lines + 8)
+        lines = _lines_for(notes_text, 106)
+        ws.row_dimensions[notes].height = max(90, 12.5 * lines + 12)
 
     # Section 1: baseline.
     for i in range(rows1):
@@ -458,9 +458,25 @@ def _make_period_workbook(results: list[MeterResult], project_name: str, periods
     notes = ws.cell(t2 + 2, 1)
     switch = "计入更换前" if periods.switch == periods.before[1] else (
         "计入更换后" if periods.switch == periods.after[0] else "未计入统计")
-    notes.value += (f"\n4. 切换日{switch}。阈值依据：更换前 — {before.threshold_basis}；"
-                    f"更换后 — {after.threshold_basis}。")
-    ws.row_dimensions[notes.row].height = max(92, _lines_for(notes.value, 84) * 15 + 8)
+    # Fill the template's numbered switch-day placeholder without touching the
+    # following responsibility disclaimer, which must remain item 5.
+    clause = (f"4. 切换日{switch}。阈值依据：更换前 — {before.threshold_basis}；"
+              f"更换后 — {after.threshold_basis}。")
+    note_lines = str(notes.value).splitlines()
+    for index, line in enumerate(note_lines):
+        if line.startswith("4. 切换日："):
+            note_lines[index] = clause
+            break
+    else:
+        disclaimer = next((i for i, line in enumerate(note_lines) if line.startswith("5. 本表“测试人员”")), None)
+        if disclaimer is None:
+            raise ValueError("同表前后对比模板缺少切换日条款或免责声明，已停止导出。")
+        note_lines.insert(disclaimer, clause)
+    notes.value = "\n".join(note_lines)
+    alignment = copy.copy(notes.alignment)
+    alignment.wrap_text = True
+    notes.alignment = alignment
+    ws.row_dimensions[notes.row].height = max(90, _lines_for(notes.value, 106) * 12.5 + 12)
     ws.page_setup.fitToHeight = 1 if n1 + n2 <= 24 else 0
     ws.page_setup.fitToWidth = 1
     ws.freeze_panes = None

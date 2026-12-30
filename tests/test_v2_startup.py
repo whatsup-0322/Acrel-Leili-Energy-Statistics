@@ -18,7 +18,7 @@ class V2StartupTests(unittest.TestCase):
             "import sys; "
             "from acrel_app import config, ui; "
             "assert config.APP_NAME == 'AcrelEnergyAssistantV2'; "
-            "assert config.APP_VERSION == '2.1.0'; "
+            "assert config.APP_VERSION == '2.1.1'; "
             "assert 'acrel_app.reporting' not in sys.modules, 'reporting loaded at startup'; "
             "assert 'openpyxl' not in sys.modules, 'openpyxl loaded at startup'; "
             "print('LAZY_STARTUP_OK')"

@@ -167,7 +167,14 @@ class TemplateLockTests(unittest.TestCase):
             path.read_bytes(),
             (_ROOT / "assets" / "耗电统计模板_新版.xlsx").read_bytes(),
         )
-        self.assertEqual(config.EXPECTED_TEMPLATE_SHA256, "96ee260afec6dd11e142ba9ef1fa56531d175250e32afe38ad7705967c5bb5e8")
+        self.assertEqual(config.EXPECTED_TEMPLATE_SHA256, "f5c71a453e3628e08ccb5d04e3df78f451fd775b02b500cdaca3d665b3973e05")
+
+    def test_same_meter_template_is_also_pinned(self):
+        from acrel_app import reporting
+
+        path = reporting.verify_period_template()
+        self.assertEqual(path, _ROOT / "assets" / "耗电统计模板_同表前后对比.xlsx")
+        self.assertEqual(reporting.PERIOD_TEMPLATE_SHA256, "a1d4f28756585540ecdc0ed92373a3aa29dafae7c4523840eebc7ed22734770e")
 
     def test_modified_template_is_rejected(self):
         altered = Path(_TEMP) / "altered_template.xlsx"

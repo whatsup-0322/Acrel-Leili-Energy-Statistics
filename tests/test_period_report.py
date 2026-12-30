@@ -4,9 +4,14 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase, mock
 
+from openpyxl import load_workbook
+
 from acrel_app import reporting
 from acrel_app.models import PeriodSpec, ReportSnapshot
 from acrel_app.service import DailyResult, MeterResult
+
+DISCLAIMER = ("本表“测试人员”栏的填写人负责核对并确认表内数据、统计口径及计算结果的真实性和完整性，"
+              "并对其提交的数据负责。")
 
 
 def sample(before=3, after=2):
@@ -57,3 +62,44 @@ class PeriodExportTests(TestCase):
                     sample().export(output, True)
             self.assertEqual(output.read_text(), 'previous')
             self.assertEqual(list(Path(tmp).iterdir()), [output])
+
+    def test_disclaimer_and_dynamic_numbering_survive_export(self):
+        with TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            comparison = sample()
+            period_out = tmp_path / 'comparison.xlsx'
+            comparison.export(period_out, False)
+            wb = load_workbook(period_out)
+            try:
+                ws = wb['耗电确认表']
+                notes = next(cell for cell in ws['A'] if isinstance(cell.value, str) and cell.value.startswith('说明：'))
+                lines = notes.value.splitlines()
+                self.assertEqual(lines[-1], '5. ' + DISCLAIMER)
+                self.assertEqual(sum(line.startswith('5. ') for line in lines), 1)
+                self.assertTrue(any(line.startswith('4. 切换日未计入统计。阈值依据：') for line in lines))
+                self.assertNotIn('_______', notes.value)
+                self.assertTrue(notes.alignment.wrap_text)
+                self.assertEqual((notes.font.name, notes.font.size), ('微软雅黑', 9))
+            finally:
+                wb.close()
+
+            # The customer template gains low-confidence guidance as item 6;
+            # the fixed responsibility statement stays item 5.
+            pair_out = tmp_path / 'pair.xlsx'
+            reporting.write_workbook(comparison.results, '测试项目', comparison.start, comparison.end, pair_out)
+            wb = load_workbook(pair_out)
+            try:
+                ws = wb['耗电确认表']
+                notes = next(cell for cell in ws['A'] if isinstance(cell.value, str) and cell.value.startswith('说明：'))
+                lines = notes.value.splitlines()
+                self.assertIn('5. ' + DISCLAIMER, lines)
+                self.assertTrue(lines[lines.index('5. ' + DISCLAIMER) + 1].startswith('6. 低可信度提示：'))
+                self.assertTrue(any(line.startswith('6. 低可信度提示：') for line in lines))
+                self.assertFalse(any(line.startswith('5. 低可信度提示：') for line in lines))
+                self.assertEqual(sum(line.startswith('5. ') for line in lines), 1)
+                self.assertNotIn('\n\n', notes.value)
+                self.assertTrue(notes.alignment.wrap_text)
+                self.assertEqual((notes.font.name, notes.font.size), ('微软雅黑', 9))
+                self.assertGreaterEqual(ws.row_dimensions[notes.row].height, 90)
+            finally:
+                wb.close()
